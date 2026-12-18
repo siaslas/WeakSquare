@@ -18,7 +18,7 @@ Game ingestion and analysis are implemented. The practice queue, review feedback
 - PGN upload and parsing with stored game metadata, raw PGN, and player Elo headers when available.
 - PostgreSQL-backed game library with analysis states and saved per-move classifications.
 - Interactive React game viewer with legal move selection, drag-and-drop, move-list navigation, keyboard controls, and a resizable board.
-- Stockfish evaluation before and after moves, normalized to the moving player's perspective, with expected-points-loss classifications.
+- Stockfish evaluation before and after moves, normalized to the moving player's perspective, with rating-aware expected-points-loss classifications.
 - Detection of forced moves from the number of legal moves in a position.
 - Live position analysis over server-sent events, displaying up to five candidate continuations as engine results arrive.
 
@@ -41,13 +41,13 @@ flowchart TB
         API["HTTP API<br/>upload, games, classifications, evaluation"]
         Parser["PGN parsing and chess rules<br/>python-chess"]
         Classifier["Move analysis<br/>before/after evaluations → expected-points loss"]
-        EngineAccess["UCI engine access<br/>shared Stockfish process and async lock"]
+        EngineAccess["UCI engine access<br/>separate PGN and interactive Stockfish sessions"]
         Training["Planned: select and prioritize<br/>mistake / blunder positions"]
         Reviews["Planned: record practice outcomes<br/>and update priorities"]
         Analytics["Planned: themes, recurring weaknesses,<br/>and progress trends"]
     end
 
-    Engine["Stockfish"]
+    Engine["Stockfish · separate PGN and interactive sessions"]
     DB[("PostgreSQL<br/>Game and MoveAnalysis")]
     FutureDB[("Planned persistence<br/>tags, training positions, review outcomes")]
 
@@ -78,18 +78,18 @@ flowchart TB
 
 ### How analysis works today
 
-The frontend reads a PGN into `chess.js` and uploads it to FastAPI. The backend parses the first game with `python-chess`, stores its metadata, walks the main line, and asks Stockfish to evaluate positions before and after each non-forced move. Usable centipawn scores are converted to expected points; the difference determines the move classification. Results are stored against the game and move index, then returned to the frontend for board overlays.
+The frontend reads a PGN into `chess.js` and uploads it to FastAPI. The backend parses the first game with `python-chess`, stores its metadata, walks the main line, and asks Stockfish to evaluate positions before and after each non-forced move. Usable centipawn scores are converted to expected points using the moving player's Elo when available; the difference determines the move classification. Mate or unavailable scores retain their typed evaluation data and are marked as skipped for expected-points classification. Forced and local-book moves carry explicit statuses. Results are stored against the game and move index, then returned to the frontend for board overlays.
 
 For an individual board position, the frontend opens an `EventSource` connection using its FEN. FastAPI streams Stockfish candidate lines and scores back as server-sent events. The frontend closes the stream when the position changes or the component unmounts.
 
-The backend currently shares one Stockfish process behind an asynchronous lock. PGN analysis runs inside the upload request; there is no background job queue or worker pool. Concurrent requests therefore compete for engine access. The planned **training queue** is a queue of practice positions for players, distinct from any future infrastructure queue for engine jobs.
+The backend starts separate Stockfish sessions for PGN classification and interactive position analysis, with an asynchronous lock for each session. PGN analysis runs inside the upload request; there is no background job queue or worker pool. Concurrent requests within each analysis path still compete for that path's engine. The planned **training queue** is a queue of practice positions for players, distinct from any future infrastructure queue for engine jobs.
 
 ### Data model
 
 | Model | Stored information |
 | --- | --- |
 | `Game` | Raw PGN, unique PGN hash, player names and Elo ratings, game metadata, creation time, and analysis status |
-| `MoveAnalysis` | Game ID, ply index, move in UCI notation, FEN before the move, expected points before/after, expected-points loss, and classification |
+| `MoveAnalysis` | Game ID, ply index, UCI/SAN move, FEN before the move, moving color, typed engine evaluations, expected points before/after, classification, forced flag, analysis status, and skip reason |
 
 A uniqueness constraint on `(game_id, ply_index)` identifies one saved analysis per move. Training positions and review outcomes do not yet have database models.
 
@@ -108,7 +108,7 @@ A uniqueness constraint on `(game_id, ply_index)` identifies one saved analysis 
 
 ### Prerequisites
 
-- Node.js and npm compatible with Vite 7.
+- Node.js 20.19+ or 22.12+ and npm for Vite 7.
 - Python and a virtual environment.
 - A running PostgreSQL instance and an application database.
 - Stockfish installed and available as `stockfish` on your `PATH`.
@@ -116,6 +116,13 @@ A uniqueness constraint on `(game_id, ply_index)` identifies one saved analysis 
 The backend does not yet include a dependency manifest or lockfile. The following installs its directly used runtime dependencies; versions are not pinned.
 
 ### Backend
+
+Clone the repository first:
+
+```bash
+git clone https://github.com/siaslas/WeakSquare.git
+cd WeakSquare
+```
 
 From the repository root:
 
@@ -179,11 +186,10 @@ Open the local URL printed by Vite, normally <http://localhost:5173>. Upload a P
 
 ## Development priorities
 
-- Strengthen the move-analysis contract, mate-score behavior, and forced-move handling across the full game traversal.
-- Add rating-aware classification: Elo headers are stored, but ratings do not yet affect the expected-points calculation.
-- Make duplicate uploads and reanalysis safe; PGN hash deduplication alone does not prevent duplicate move-analysis inserts.
-- Return structured analyses keyed by ply index instead of associating classification strings by array position.
-- Add focused analysis and persistence tests.
+- Extend mate-score classification beyond the current explicit skipped status.
+- Validate rating-aware expected-points behavior with more real games.
+- Design recovery/reanalysis for failed uploads. Completed duplicate uploads reuse stored per-ply analyses; in-progress duplicates return 202 and failed ones return 409.
+- Broaden the focused analysis, engine-isolation, serialization, and persistence checks already present in `app/backend/tests/`.
 - Build mistake/theme tagging, the prioritized practice queue, review outcomes, and weakness analytics.
 
 WeakSquare is currently a local development prototype without user authentication or per-user game ownership. Its classification model and thresholds are provisional, and do not reproduce Chess.com's proprietary classifications.
@@ -194,3 +200,7 @@ WeakSquare is currently a local development prototype without user authenticatio
 - [Move classification implementation plan](docs/move-classification-plan.md): incremental work, edge cases, and verification priorities. Some status notes predate the current code.
 - [Page and feature notes](docs/todo.md): game review, library, training queue, and analytics pages.
 - [Original six-week roadmap](docs/roadmap.pdf): the progression from foundations and ingestion to training and analytics.
+
+## Development checks
+
+From `app/frontend/`, run `npm run lint` and `npm run build`. The backend has no pinned test manifest; install `pytest` in the backend virtual environment and run `python -m pytest tests/` from `app/backend/`. Inspect individual test modules for database/environment prerequisites. These commands describe the available checks; they do not imply the current checkout passes them.
